@@ -112,5 +112,31 @@ class MigrationTests(unittest.TestCase):
                 self.assertEqual((rec.duration_minutes, rec.priority_rank), (60, 3))
 
 
+class ZonderWhenTests(unittest.TestCase):
+    RAW = (
+        "Anytime\tA1\tBel Piet\t\t@w\tProject X\n"
+        "Anytime\tA2\tBegroting\t2026-12-20\t\t\n"
+        "Someday\tS1\tOoit\t\t\tThuis\n"
+        "Inbox\tI1\tLos idee\t\t\t\n"
+        "kapot\n"
+    )
+
+    def test_parse_skips_malformed_rows(self):
+        import zonder_when
+        self.assertEqual(len(zonder_when.parse(self.RAW)), 4)
+
+    def test_render_groups_by_list_and_filters_deadline(self):
+        import zonder_when
+        rows = zonder_when.parse(self.RAW)
+        text = zonder_when.render(rows)
+        self.assertIn("== Anytime (2) ==", text)
+        self.assertIn("deadline 2026-12-20", text)
+        self.assertIn("Totaal: 4", text)
+        text = zonder_when.render(rows, only_no_deadline=True)
+        self.assertIn("== Anytime (1) ==", text)
+        self.assertNotIn("Begroting", text)
+        self.assertIn("Totaal: 3", text)
+
+
 if __name__ == "__main__":
     unittest.main()
