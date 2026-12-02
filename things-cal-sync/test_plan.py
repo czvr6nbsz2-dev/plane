@@ -125,6 +125,14 @@ class ZonderWhenTests(unittest.TestCase):
         import zonder_when
         self.assertEqual(len(zonder_when.parse(self.RAW)), 4)
 
+    def test_projects_group_comes_first(self):
+        import zonder_when
+        rows = zonder_when.parse("Projecten\tP1\tTaak in project\t\t\tDak\n" + self.RAW)
+        text = zonder_when.render(rows)
+        self.assertIn("== Projecten (1) ==", text)
+        self.assertLess(text.index("Projecten"), text.index("== Anytime"))
+        self.assertIn("Totaal: 5", text)
+
     def test_render_groups_by_list_and_filters_deadline(self):
         import zonder_when
         rows = zonder_when.parse(self.RAW)

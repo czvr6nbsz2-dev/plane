@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """List open Things 3 to-dos that have no When date.
 
-Looks at Inbox, Anytime and Someday (Today and Upcoming always have a date).
-Projects themselves are left out; their to-dos are listed.
+Searches every open project (including Someday and scheduled ones) and the
+loose to-dos in Inbox, Anytime and Someday. Today and Upcoming always have a
+date. Projects themselves are left out; their to-dos are listed.
 
 Usage:
     python3 zonder_when.py                    # all to-dos without When
@@ -13,10 +14,49 @@ import subprocess
 import sys
 from collections import defaultdict
 
-LISTS = ("Inbox", "Anytime", "Someday")
+LISTS = ("Projecten", "Inbox", "Anytime", "Someday")
 TIMEOUT = 180
 
-SCRIPT = r'''
+# Per to-do: collects a row when it has no When date. Shared by the project
+# loop and the list loop; expects `t` (the to-do) and `lname` (group label).
+_BODY = r'''
+set tid to id of t
+if tid is not in seenIds then
+    set end of seenIds to tid
+    set isProject to false
+    try
+        if class of t is project then set isProject to true
+    end try
+    set hasWhen to false
+    try
+        if activation date of t is not missing value then set hasWhen to true
+    end try
+    if isProject is false and hasWhen is false then
+        set ddate to ""
+        try
+            if due date of t is not missing value then set ddate to my isoDate(due date of t)
+        end try
+        set tagStr to ""
+        try
+            set tagStr to tag names of t
+        end try
+        set pname to ""
+        try
+            set theProject to project of t
+            if theProject is not missing value then set pname to name of theProject
+        end try
+        if pname is "" then
+            try
+                set theArea to area of t
+                if theArea is not missing value then set pname to name of theArea
+            end try
+        end if
+        set output to output & lname & tab & tid & tab & (name of t) & tab & ddate & tab & tagStr & tab & pname & linefeed
+    end if
+end if
+'''
+
+_TEMPLATE = r'''
 on isoDate(d)
     if d is missing value then return ""
     set y to year of d as integer
@@ -31,6 +71,31 @@ end isoDate
 set output to ""
 set seenIds to {}
 tell application "Things3"
+    -- 1. Every open project, whatever list it sits in (Anytime, Someday,
+    --    scheduled): its open to-dos.
+    repeat with pr in projects
+        set prOpen to false
+        try
+            if status of pr is open then set prOpen to true
+        end try
+        if prOpen then
+            set lname to "Projecten"
+            try
+                set todoList to to dos of pr
+            on error
+                set todoList to {}
+            end try
+            repeat with t in todoList
+                try
+                    if status of t is open then
+                        @@BODY@@
+                    end if
+                end try
+            end repeat
+        end if
+    end repeat
+
+    -- 2. Loose to-dos (not in a project) in Inbox, Anytime and Someday.
     repeat with ln in {"Inbox", "Anytime", "Someday"}
         set lname to contents of ln
         try
@@ -40,46 +105,15 @@ tell application "Things3"
         end try
         repeat with t in todoList
             try
-                set tid to id of t
-                if tid is not in seenIds then
-                    set end of seenIds to tid
-                    set isProject to false
-                    try
-                        if class of t is project then set isProject to true
-                    end try
-                    set hasWhen to false
-                    try
-                        if activation date of t is not missing value then set hasWhen to true
-                    end try
-                    if isProject is false and hasWhen is false then
-                        set ddate to ""
-                        try
-                            if due date of t is not missing value then set ddate to my isoDate(due date of t)
-                        end try
-                        set tagStr to ""
-                        try
-                            set tagStr to tag names of t
-                        end try
-                        set pname to ""
-                        try
-                            set theProject to project of t
-                            if theProject is not missing value then set pname to name of theProject
-                        end try
-                        if pname is "" then
-                            try
-                                set theArea to area of t
-                                if theArea is not missing value then set pname to name of theArea
-                            end try
-                        end if
-                        set output to output & lname & tab & tid & tab & (name of t) & tab & ddate & tab & tagStr & tab & pname & linefeed
-                    end if
-                end if
+                @@BODY@@
             end try
         end repeat
     end repeat
 end tell
 return output
 '''
+
+SCRIPT = _TEMPLATE.replace("@@BODY@@", _BODY)
 
 
 def read_things() -> str:
