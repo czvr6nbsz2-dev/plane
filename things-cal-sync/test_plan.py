@@ -256,5 +256,31 @@ class RollForwardTests(unittest.TestCase):
             self.assertEqual(self.cal["q"][1:], (at(8, 30), at(9)))
 
 
+class LockTests(unittest.TestCase):
+    def test_old_lock_of_a_live_run_is_respected(self):
+        import os, time
+        import sync
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / "sync.lock"
+            path.write_text(f"{os.getpid()}\n")
+            old = time.time() - 3 * 3600
+            os.utime(path, (old, old))
+            with self.assertRaises(sync.LockBusy):
+                with sync.FileLock(path):
+                    pass
+
+    def test_old_lock_of_a_dead_run_is_taken_over(self):
+        import os, time
+        import sync
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / "sync.lock"
+            path.write_text("999999\n")
+            old = time.time() - 3 * 3600
+            os.utime(path, (old, old))
+            with sync.FileLock(path):
+                self.assertTrue(path.exists())
+            self.assertFalse(path.exists())
+
+
 if __name__ == "__main__":
     unittest.main()

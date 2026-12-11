@@ -56,6 +56,18 @@ class LockBusy(RuntimeError):
     pass
 
 
+def _pid_alive(pid: Optional[int]) -> bool:
+    if pid is None:
+        return False
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
 class FileLock:
     def __init__(self, path: Path, stale_seconds: int = config.LOCK_STALE_SECONDS):
         self.path = path
@@ -71,7 +83,11 @@ class FileLock:
                 age = time.time() - self.path.stat().st_mtime
             except FileNotFoundError:
                 age = 0
-            if age > self.stale_seconds:
+            # A run can take hours (Calendar.app via Exchange is slow). Taking
+            # the lock over from a run that is still alive lets two runs read
+            # each other's half-written state, which pinned tasks to 08:00.
+            # So the lock is only stale when its process is gone.
+            if age > self.stale_seconds and not _pid_alive(self._holder_pid()):
                 log.warning("Removing stale lock file (age=%.0fs): %s", age, self.path)
                 try:
                     self.path.unlink()
@@ -82,6 +98,12 @@ class FileLock:
                 raise LockBusy(f"Lock held: {self.path} (age={age:.0f}s)")
         os.write(self.fd, f"{os.getpid()}\n".encode())
         return self
+
+    def _holder_pid(self) -> Optional[int]:
+        try:
+            return int(self.path.read_text().strip() or 0) or None
+        except (OSError, ValueError):
+            return None
 
     def __exit__(self, *a):
         if self.fd is not None:
