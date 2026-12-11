@@ -117,6 +117,15 @@ def _default_slot(target_date: date, minutes: int = config.SLOT_MINUTES) -> tupl
     return start, start + timedelta(minutes=minutes)
 
 
+def _is_sync_placeholder(record, event) -> bool:
+    """True if the event sits exactly where _default_slot puts a new task."""
+    if record.user_pinned:
+        return False
+    d = event.start_dt.date()
+    start, end = _default_slot(d, record.duration_minutes or config.SLOT_MINUTES)
+    return (event.start_dt, event.end_dt) == (start, end)
+
+
 # ---------------------------------------------------------------------------
 # Phase 1 helper: dedupe events sharing a things_id
 # ---------------------------------------------------------------------------
@@ -247,18 +256,17 @@ def phase_things_to_calendar(conn, active_tasks, cal_by_things_id, summary):
 
 
 def _create_for_task(conn, task, target_date, summary, replace=False):
-    start_dt, end_dt = _default_slot(target_date, task.duration_minutes)
-    try:
-        uid = calendar_bridge.create_event(
-            title=task.title, start_dt=start_dt, end_dt=end_dt, things_id=task.things_id,
-        )
-    except calendar_bridge.AppleScriptError as exc:
-        log.error("Failed to create event for %s: %s", task.things_id, exc)
-        summary.errors += 1
-        return
+    """Register a task for its date; the calendar event itself is made in Phase 6.
 
+    Creating the event at a placeholder time and moving it a moment later lets
+    Exchange win the race: it pushes the placeholder back, the next run reads
+    that as a user drag and pins every rolled-forward task to the same slot.
+    So the record is stored without a cal_uid and phase_restack creates the
+    event straight at its stacked slot.
+    """
+    start_dt, end_dt = _default_slot(target_date, task.duration_minutes)
     record = SyncRecord(
-        things_id=task.things_id, cal_uid=uid, things_title=task.title,
+        things_id=task.things_id, cal_uid=None, things_title=task.title,
         synced_date=_date_iso(target_date),
         synced_start_time=_iso(start_dt), synced_end_time=_iso(end_dt),
         user_pinned=False, pinned_start_time=None, pinned_end_time=None,
@@ -268,14 +276,16 @@ def _create_for_task(conn, task, target_date, summary, replace=False):
         duration_minutes=task.duration_minutes, priority_rank=task.today_rank,
     )
     db.upsert_record(conn, record)
+    # upsert keeps an existing plan; a (re)created task takes its current one
+    db.update_plan(conn, task.things_id, task.duration_minutes, task.today_rank)
     summary.affected_dates.add(record.synced_date)
     if replace:
         summary.updated += 1
     else:
         summary.created += 1
     log.info(
-        "%s event for things_id=%s on %s (%r)",
-        "Replaced" if replace else "Created",
+        "%s task things_id=%s on %s (%r); event follows in restack",
+        "Re-planned" if replace else "Planned",
         task.things_id, record.synced_date, task.title,
     )
 
@@ -351,6 +361,20 @@ def phase_calendar_to_things(conn, active_tasks, cal_events, summary):
                 )
                 summary.affected_dates.add(record.synced_date)
                 summary.affected_dates.add(new_date.isoformat())
+
+            elif change == "time_moved" and _is_sync_placeholder(record, event):
+                # The event sits at the placeholder slot the sync itself once
+                # wrote while the DB says the restack moved it: Exchange pushed
+                # the old version back. Not a drag by the user, so no pin.
+                log.info(
+                    "Calendar reverted %s to placeholder %s; restacking, not pinning",
+                    event.things_id, _iso(event.start_dt),
+                )
+                db.update_times(
+                    conn, record.things_id, record.synced_date,
+                    _iso(event.start_dt), _iso(event.end_dt), _now_iso(),
+                )
+                summary.affected_dates.add(record.synced_date)
 
             elif change == "time_moved":
                 # Same-day time OR duration change → pin, leave Things alone
@@ -475,6 +499,40 @@ def _busy_slots(conn, start_date: date, end_date: date):
     return by_date
 
 
+def _drop_placeholder_pins(conn, target_date, pinned_map):
+    """Unpin tasks stuck together on the placeholder slot.
+
+    Older runs pinned rolled-forward tasks when Exchange reverted them to the
+    placeholder. Several Things tasks pinned to that same slot is never a
+    user choice, so those pins are released and the tasks restacked.
+    """
+    by_slot: dict[tuple[datetime, datetime], list[str]] = {}
+    for tid, slot in pinned_map.items():
+        by_slot.setdefault(slot, []).append(tid)
+    for slot, tids in by_slot.items():
+        if len(tids) < 2 or slot[0] != _default_slot(target_date)[0]:
+            continue
+        for tid in tids:
+            log.info("Releasing placeholder pin of %s at %s", tid, _iso(slot[0]))
+            db.set_pinned(conn, tid, False, None, None)
+            del pinned_map[tid]
+
+
+def _create_event_at(conn, r, target_date, start_dt, end_dt, summary):
+    try:
+        uid = calendar_bridge.create_event(
+            title=r.things_title, start_dt=start_dt, end_dt=end_dt, things_id=r.things_id,
+        )
+    except calendar_bridge.AppleScriptError as exc:
+        log.error("Failed to create event for %s: %s", r.things_id, exc)
+        summary.errors += 1
+        return
+    db.set_cal_uid(conn, r.things_id, uid)
+    db.update_times(
+        conn, r.things_id, target_date.isoformat(), _iso(start_dt), _iso(end_dt), _now_iso(),
+    )
+
+
 def phase_restack(conn, summary):
     if not summary.affected_dates:
         return
@@ -508,6 +566,8 @@ def phase_restack(conn, summary):
                 except ValueError:
                     log.warning("Bad pinned time on %s; ignoring pin", r.things_id)
 
+        _drop_placeholder_pins(conn, target_date, pinned_map)
+
         def sort_key(r):
             # Priority: position in Things' Today list first (top = earliest);
             # tasks outside Today follow, oldest first.
@@ -536,10 +596,11 @@ def phase_restack(conn, summary):
 
         for r in records_sorted:
             new_start, new_end = assignments[r.things_id]
+            if not r.cal_uid:
+                _create_event_at(conn, r, target_date, new_start, new_end, summary)
+                continue
             if (_iso(new_start) == r.synced_start_time
                     and _iso(new_end) == r.synced_end_time):
-                continue
-            if not r.cal_uid:
                 continue
             try:
                 calendar_bridge.update_event_times(r.cal_uid, new_start, new_end)

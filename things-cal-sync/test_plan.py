@@ -146,5 +146,115 @@ class ZonderWhenTests(unittest.TestCase):
         self.assertIn("Totaal: 3", text)
 
 
+class RollForwardTests(unittest.TestCase):
+    """Rolled-forward and new Today tasks end up in 30-minute slots, not one block."""
+
+    def setUp(self):
+        import sync
+        self.sync = sync
+        self.tmp = tempfile.TemporaryDirectory()
+        self.path = Path(self.tmp.name) / "t.db"
+        db.init_db(self.path)
+        self.cal = {}  # uid -> (things_id, start, end)
+        self.n = 0
+
+        def create_event(title, start_dt, end_dt, things_id, **kw):
+            self.n += 1
+            uid = f"u{self.n}"
+            self.cal[uid] = (things_id, start_dt, end_dt)
+            return uid
+
+        def update_event_times(uid, s, e, **kw):
+            tid, _, _ = self.cal[uid]
+            self.cal[uid] = (tid, s, e)
+
+        self.saved = {}
+        cb = sync.calendar_bridge
+        for name, fn in (("create_event", create_event),
+                         ("update_event_times", update_event_times),
+                         ("delete_event", lambda uid, **kw: self.cal.pop(uid, None))):
+            self.saved[name] = getattr(cb, name)
+            setattr(cb, name, fn)
+        self.saved_busy = sync._busy_slots
+        sync._busy_slots = lambda conn, a, b: {}
+
+    def tearDown(self):
+        for name, fn in self.saved.items():
+            setattr(self.sync.calendar_bridge, name, fn)
+        self.sync._busy_slots = self.saved_busy
+        self.tmp.cleanup()
+
+    def events(self):
+        return sorted((s, e) for _, s, e in self.cal.values())
+
+    def test_new_events_are_created_at_their_stacked_slot(self):
+        from models import SyncSummary
+        from datetime import timedelta
+        today = date.today()
+        # two left over from yesterday (roll forward), two planned for today
+        tasks = {
+            t.things_id: t for t in (
+                ThingsTask(f"t{i}", f"t{i}", today - timedelta(days=1 if i < 2 else 0),
+                           None, None, None, True, today_rank=i)
+                for i in range(4)
+            )
+        }
+        with db.connect(self.path) as conn:
+            summary = SyncSummary()
+            self.sync.phase_things_to_calendar(conn, tasks, {}, summary)
+            self.sync.phase_restack(conn, summary)
+            def t(h, m=0):
+                return datetime(today.year, today.month, today.day, h, m)
+            self.assertEqual(
+                self.events(),
+                [(t(8), t(8, 30)), (t(8, 30), t(9)), (t(9), t(9, 30)), (t(9, 30), t(10))],
+            )
+            for r in db.records_for_date(conn, today.isoformat()):
+                self.assertIsNotNone(r.cal_uid)
+
+    def test_exchange_revert_to_placeholder_is_not_a_pin(self):
+        from models import CalEvent, SyncRecord, SyncSummary
+        with db.connect(self.path) as conn:
+            db.upsert_record(conn, SyncRecord(
+                "a", "u1", "a", DAY.isoformat(), "2026-11-20T09:00:00", "2026-11-20T09:30:00",
+                False, None, None, "n", None, None))
+            summary = SyncSummary()
+            ev = CalEvent("u1", "a", at(8), at(8, 30), "", things_id="a")
+            self.sync.phase_calendar_to_things(conn, {}, [ev], summary)
+            self.assertFalse(db.get_record(conn, "a").user_pinned)
+            self.assertEqual(summary.pinned, 0)
+            self.assertIn(DAY.isoformat(), summary.affected_dates)
+
+    def test_tasks_pinned_together_on_placeholder_are_released(self):
+        from models import SyncRecord, SyncSummary
+        with db.connect(self.path) as conn:
+            for i in range(3):
+                uid = f"p{i}"
+                self.cal[uid] = (f"t{i}", at(8), at(8, 30))
+                db.upsert_record(conn, SyncRecord(
+                    f"t{i}", uid, f"t{i}", DAY.isoformat(), "2026-11-20T08:00:00",
+                    "2026-11-20T08:30:00", True, "2026-11-20T08:00:00",
+                    "2026-11-20T08:30:00", "n", None, None))
+            summary = SyncSummary(affected_dates={DAY.isoformat()})
+            self.sync.phase_restack(conn, summary)
+            self.assertEqual(
+                self.events(), [(at(8), at(8, 30)), (at(8, 30), at(9)), (at(9), at(9, 30))])
+
+    def test_single_user_pin_at_eight_is_kept(self):
+        from models import SyncRecord, SyncSummary
+        with db.connect(self.path) as conn:
+            self.cal["p"] = ("p", at(8), at(8, 30))
+            self.cal["q"] = ("q", at(8), at(8, 30))
+            db.upsert_record(conn, SyncRecord(
+                "p", "p", "p", DAY.isoformat(), "2026-11-20T08:00:00", "2026-11-20T08:30:00",
+                True, "2026-11-20T08:00:00", "2026-11-20T08:30:00", "n", None, None))
+            db.upsert_record(conn, SyncRecord(
+                "q", "q", "q", DAY.isoformat(), "2026-11-20T08:00:00", "2026-11-20T08:30:00",
+                False, None, None, "n", None, None))
+            self.sync.phase_restack(conn, SyncSummary(affected_dates={DAY.isoformat()}))
+            self.assertEqual(self.cal["p"][1:], (at(8), at(8, 30)))
+            self.assertEqual(self.cal["q"][1:], (at(8, 30), at(9)))
+
+
 if __name__ == "__main__":
     unittest.main()

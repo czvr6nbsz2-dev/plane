@@ -186,6 +186,9 @@ def update_times(conn, things_id, synced_date, synced_start_time, synced_end_tim
     )
 
 
+def set_cal_uid(conn, things_id, cal_uid):
+    conn.execute("UPDATE task_map SET cal_uid = ? WHERE things_id = ?", (cal_uid, things_id))
+
 def set_pinned(conn, things_id, pinned, pinned_start_time, pinned_end_time):
     conn.execute(
         """
